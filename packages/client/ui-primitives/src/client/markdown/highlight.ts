@@ -102,6 +102,83 @@ export function patchPerlGrammar(grammars: LangModule['default']): LangModule['d
   return grammars.map(grammar => grammar === perl ? { ...perl, patterns } : grammar)
 }
 
+/** A C++ grammar registration, typed through the boot TypeScript grammar so no direct
+ *  `@shikijs/types` dependency is needed. */
+type CppRegistration = (typeof langTs)[number]
+
+/** One TextMate rule of a C++ grammar registration. */
+type CppRule = CppRegistration['patterns'][number]
+
+/** The zero-width assertion tail of the C++ grammar family's comment/whitespace skip
+ *  prefix, exactly as `@shikijs/langs` 4.4.3 inlines it into the cpp module's rules. */
+const CPP_SKIP_PREFIX_TAIL = '|\\s++|(?<=\\W)|(?=\\W)|^|\\n?$|\\A|\\Z'
+
+/** The single-assertion replacement for {@link CPP_SKIP_PREFIX_TAIL}: true at exactly
+ *  the positions the vendored cluster is true at — `\W` is the complement of `\w`, and
+ *  a missing neighbour character fails the conjunction the negation rejects — while
+ *  matching empty once instead of through several overlapping branches. The consuming
+ *  `\n?$` branch stays; the vendored cluster's `(?=\W)` branch already matched empty
+ *  before it, because a newline is `\W`, so the replacement keeps every match. */
+const CPP_SKIP_PREFIX_TAIL_PATCHED = '|\\s++|(?!(?<=\\w)(?=\\w))|\\n?$'
+
+/**
+ * Replace the zero-width assertion tail of the C++ grammar family's comment/whitespace
+ * skip prefix with the single equivalent assertion of {@link CPP_SKIP_PREFIX_TAIL_PATCHED}.
+ * The vendored tail lets the prefix match empty through several branches at one
+ * position — `(?<=\W)`, `(?=\W)`, `^`, `\n?$`, `\A` and `\Z` overlap at string and
+ * line boundaries — and the cpp module's declaration rules nest the prefix inside
+ * repeated groups, such as the `&`/`*` modifier runs of the operator and conversion
+ * rules. The JavaScript regex engine emulates the grammar's possessive quantifiers
+ * with capture-and-backreference groups, so after a failed match the engine
+ * re-explores every nesting level's empty matches: a source line such as
+ * `printf("\n\n***********************UDP Packet*************************\n");` — a
+ * `\n` escape followed by long `*` runs inside a string literal — cost 56 seconds of
+ * renderer main thread while the file preview highlighted it, and the cost grows
+ * about ×1.9 per additional `*`. Tokenization is unchanged: the replacement is true
+ * at exactly the positions the vendored cluster is true at and matches empty once.
+ * `@shikijs/langs` 4.4.3 inlines the tail 719 times across the cpp module's
+ * grammars; the `c` module carries none.
+ * @param grammars - the `@shikijs/langs/cpp` default export, left unmodified.
+ * @returns copies of `grammars` with the tail replaced in every pattern string that carries it.
+ * @throws When no pattern carries the tail, so an upstream grammar change would leave
+ * the exponential path unpatched. The lazy load then rejects unhandled and C++ code
+ * renders as plain text.
+ */
+export function patchCppGrammar(grammars: LangModule['default']): LangModule['default'] {
+  let replaced = 0
+  const patchTail = (pattern: string): string => {
+    if (!pattern.includes(CPP_SKIP_PREFIX_TAIL)) return pattern
+    replaced += pattern.split(CPP_SKIP_PREFIX_TAIL).length - 1
+    return pattern.split(CPP_SKIP_PREFIX_TAIL).join(CPP_SKIP_PREFIX_TAIL_PATCHED)
+  }
+  const walk = <T extends CppRule>(rule: T): T => {
+    let out = rule
+    if (typeof out.match === 'string') out = Object.assign({}, out, { match: patchTail(out.match) })
+    if (typeof out.begin === 'string') out = Object.assign({}, out, { begin: patchTail(out.begin) })
+    if (typeof out.end === 'string') out = Object.assign({}, out, { end: patchTail(out.end) })
+    if (typeof out.while === 'string') out = Object.assign({}, out, { while: patchTail(out.while) })
+    if (out.patterns !== undefined) out = Object.assign({}, out, { patterns: out.patterns.map(walk) })
+    for (const field of ['captures', 'beginCaptures', 'endCaptures', 'whileCaptures'] as const) {
+      const captures = out[field]
+      if (captures === undefined) continue
+      const patchedCaptures = Object.assign({}, captures)
+      for (const [id, sub] of Object.entries(patchedCaptures)) patchedCaptures[id] = walk(sub)
+      out = Object.assign({}, out, { [field]: patchedCaptures })
+    }
+    if (out.repository !== undefined) {
+      const repository = Object.assign({}, out.repository)
+      for (const [name, sub] of Object.entries(repository)) repository[name] = walk(sub)
+      out = Object.assign({}, out, { repository })
+    }
+    return out
+  }
+  const patched = grammars.map(walk)
+  if (replaced === 0) {
+    throw new Error(`ui-primitives: expected the C++ grammar comment/whitespace skip prefix to patch for the JavaScript regex engine exponential backtracking, found ${replaced}; update or delete the patch`)
+  }
+  return patched
+}
+
 /**
  * The non-boot extension grammars, each behind a dynamic import so its module
  * stays out of the boot chunk until a code surface renders that language.
@@ -118,7 +195,7 @@ const LAZY_GRAMMARS = new Map<string, () => Promise<LangModule>>([
   ['rust', () => import('@shikijs/langs/rust')],
   ['java', () => import('@shikijs/langs/java')],
   ['c', () => import('@shikijs/langs/c')],
-  ['cpp', () => import('@shikijs/langs/cpp')],
+  ['cpp', async () => ({ default: patchCppGrammar((await import('@shikijs/langs/cpp')).default) })],
   ['csharp', () => import('@shikijs/langs/csharp')],
   ['kotlin', () => import('@shikijs/langs/kotlin')],
   ['swift', () => import('@shikijs/langs/swift')],
